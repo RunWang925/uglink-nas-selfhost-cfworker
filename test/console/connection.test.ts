@@ -1,0 +1,455 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { BootstrapResponse } from '../../src/application/console/contracts';
+import { defaultConfig } from '../../src/domain/configuration/defaults';
+import worker from '../../src/interfaces/http/console/worker';
+import type { ConsoleWorkerEnv } from '../../src/interfaces/http/console/environment';
+import { toBase64Url } from '../../src/infrastructure/security/session-crypto';
+
+const ORIGIN = 'http://console.test';
+const ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
+const API_TOKEN = 'cloudflare-api-token-used-only-for-testing';
+
+function envelope(result: unknown, status = 200): Response {
+  return new Response(JSON.stringify({
+    success: status >= 200 && status < 300,
+    result,
+    errors: status >= 400 ? [{ code: 10000, message: 'mock authorization failure' }] : []
+  }), { status, headers: { 'Content-Type': 'application/json' } });
+}
+
+function fakeKv(): { namespace: KVNamespace; values: Map<string, string> } {
+  const values = new Map<string, string>();
+  const namespace = {
+    async get(key: string, type?: string) {
+      const value = values.get(key) ?? null;
+      if (type === 'json' && value) return JSON.parse(value) as unknown;
+      return value;
+    },
+    async put(key: string, value: string | ArrayBuffer | ArrayBufferView | ReadableStream) {
+      values.set(key, String(value));
+    },
+    async delete(key: string) {
+      values.delete(key);
+    }
+  } as KVNamespace;
+  return { namespace, values };
+}
+
+function environment(): { env: ConsoleWorkerEnv; values: Map<string, string> } {
+  const { namespace, values } = fakeKv();
+  return {
+    env: {
+      CONSOLE_SESSIONS: namespace,
+      CONSOLE_TITLE: 'UGLINK Control',
+      SESSION_ENCRYPTION_KEY: toBase64Url(new Uint8Array(32).fill(7))
+    },
+    values
+  };
+}
+
+async function openSession(env: ConsoleWorkerEnv): Promise<{ cookie: string; bootstrap: BootstrapResponse }> {
+  const response = await worker.fetch(new Request(`${ORIGIN}/api/bootstrap`), env);
+  const cookie = response.headers.get('set-cookie')?.split(';')[0];
+  if (!cookie) throw new Error('Session cookie was not created.');
+  return { cookie, bootstrap: await response.json() as BootstrapResponse };
+}
+
+function connectionRequest(cookie: string, csrfToken: string): Request {
+  return new Request(`${ORIGIN}/api/connections/cloudflare`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Cookie: cookie,
+      Origin: ORIGIN,
+      'X-CSRF-Token': csrfToken
+    },
+    body: JSON.stringify({
+      accountId: ACCOUNT_ID,
+      apiToken: API_TOKEN,
+      workerName: 'uglink-test'
+    })
+  });
+}
+
+function inspectRequest(cookie: string, csrfToken: string): Request {
+  return new Request(`${ORIGIN}/api/connections/cloudflare/inspect`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Cookie: cookie,
+      Origin: ORIGIN,
+      'X-CSRF-Token': csrfToken
+    },
+    body: JSON.stringify({
+      accountId: ACCOUNT_ID,
+      apiToken: API_TOKEN,
+      workerName: 'uglink-test'
+    })
+  });
+}
+
+function cloudConfigurationRequest(path: 'import' | 'dismiss', cookie: string, csrfToken: string): Request {
+  return new Request(`${ORIGIN}/api/configuration/cloud/${path}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Cookie: cookie,
+      Origin: ORIGIN,
+      'X-CSRF-Token': csrfToken
+    },
+    body: '{}'
+  });
+}
+
+function modeRequest(cookie: string, csrfToken: string, accessMode: string): Request {
+  return new Request(`${ORIGIN}/api/connections/mode`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Cookie: cookie,
+      Origin: ORIGIN,
+      'X-CSRF-Token': csrfToken
+    },
+    body: JSON.stringify({ accessMode })
+  });
+}
+
+function nasCredentialsRequest(cookie: string, csrfToken: string, body: object): Request {
+  return new Request(`${ORIGIN}/api/nas/credentials`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Cookie: cookie,
+      Origin: ORIGIN,
+      'X-CSRF-Token': csrfToken
+    },
+    body: JSON.stringify(body)
+  });
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('NAS credentials from setup', () => {
+  it('stores NAS credentials in the encrypted session without logging in', async () => {
+    const { env, values } = environment();
+    const { cookie, bootstrap } = await openSession(env);
+    const response = await worker.fetch(
+      nasCredentialsRequest(cookie, bootstrap.csrfToken, {
+        id: 'uglink-id-123', username: 'nas-user', password: 'nas-password'
+      }),
+      env
+    );
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ ok: true });
+    // Stored value must be sealed, never plaintext.
+    expect([...values.values()].some((value) => value.includes('nas-password'))).toBe(false);
+  });
+
+  it('rejects incomplete NAS credentials', async () => {
+    const { env } = environment();
+    const { cookie, bootstrap } = await openSession(env);
+    const response = await worker.fetch(
+      nasCredentialsRequest(cookie, bootstrap.csrfToken, { id: 'uglink-id-123' }),
+      env
+    );
+    expect(response.status).toBe(400);
+  });
+});
+
+describe('Cloudflare API Token connection', () => {
+  it('reports container liveness without creating a console session', async () => {
+    const { env, values } = environment();
+    const response = await worker.fetch(new Request(`${ORIGIN}/api/health`), env);
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ status: 'ok' });
+    expect(response.headers.has('set-cookie')).toBe(false);
+    expect(values.size).toBe(0);
+  });
+
+  it('verifies required resources and stores the token only inside the encrypted server session', async () => {
+    const calls: Array<{ url: string; authorization: string | null }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({
+        url,
+        authorization: new Headers(init?.headers).get('Authorization')
+      });
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}`)) {
+        return envelope({ id: ACCOUNT_ID, name: 'Test Account' });
+      }
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}/workers/domains`)) return envelope([]);
+      if (url.includes(`/accounts/${ACCOUNT_ID}/storage/kv/namespaces`)) return envelope([]);
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}/workers/scripts/uglink-test/settings`)) {
+        return envelope(null, 404);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }));
+
+    const { env, values } = environment();
+    const initial = await openSession(env);
+    expect(initial.bootstrap.authenticated).toBe(false);
+
+    const response = await worker.fetch(connectionRequest(initial.cookie, initial.bootstrap.csrfToken), env);
+    const body = await response.json() as BootstrapResponse;
+
+    expect(response.status).toBe(200);
+    expect(body.authenticated).toBe(true);
+    expect(body.target).toMatchObject({
+      accountId: ACCOUNT_ID,
+      accountName: 'Test Account',
+      workerName: 'uglink-test'
+    });
+    expect(JSON.stringify(body)).not.toContain(API_TOKEN);
+    expect([...values.values()].every((value) => !value.includes(API_TOKEN))).toBe(true);
+    expect(calls).toHaveLength(4);
+    expect(calls.every((call) => call.authorization === `Bearer ${API_TOKEN}`)).toBe(true);
+  });
+
+  it('does not reuse the deployed cloud configuration after connecting', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}`)) {
+        return envelope({ id: ACCOUNT_ID, name: 'Test Account' });
+      }
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}/workers/domains`)) return envelope([]);
+      if (url.includes(`/accounts/${ACCOUNT_ID}/storage/kv/namespaces?`)) return envelope([]);
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}/workers/scripts/uglink-test/settings`)) {
+        return envelope({
+          bindings: [
+            { name: 'UGLINK_CONTROL_MANAGED', type: 'plain_text', text: 'v1' },
+            { name: 'UGLINK_CACHE', type: 'kv_namespace', namespace_id: 'namespace-id' }
+          ]
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }));
+
+    const { env } = environment();
+    const initial = await openSession(env);
+    const response = await worker.fetch(connectionRequest(initial.cookie, initial.bootstrap.csrfToken), env);
+    const body = await response.json() as BootstrapResponse;
+
+    expect(response.status).toBe(200);
+    // 完全不复用：连接后没有云端配置导入提示，已发布配置保持不变。
+    expect('cloudConfiguration' in body).toBe(false);
+    expect(body.configuration?.deployed).toEqual(defaultConfig());
+    expect(body.configuration?.draft).toBeUndefined();
+
+    const dismissedResponse = await worker.fetch(
+      cloudConfigurationRequest('dismiss', initial.cookie, initial.bootstrap.csrfToken),
+      env
+    );
+    expect(dismissedResponse.status).toBe(404);
+    const importedResponse = await worker.fetch(
+      cloudConfigurationRequest('import', initial.cookie, initial.bootstrap.csrfToken),
+      env
+    );
+    expect(importedResponse.status).toBe(404);
+  });
+
+  it('inspect reports a free worker name without suggestions', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}/workers/scripts/uglink-test/settings`)) {
+        return envelope(null, 404);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }));
+
+    const { env } = environment();
+    const initial = await openSession(env);
+    const response = await worker.fetch(inspectRequest(initial.cookie, initial.bootstrap.csrfToken), env);
+    const body = await response.json() as { status: string; suggestedName?: string; workerName: string };
+
+    expect(response.status).toBe(200);
+    expect(body).toEqual({ status: 'free', workerName: 'uglink-test' });
+  });
+
+  it('inspect detects an existing managed deployment and suggests an unused name', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}/workers/scripts/uglink-test/settings`)) {
+        return envelope({
+          bindings: [
+            { name: 'UGLINK_CONTROL_MANAGED', type: 'plain_text', text: 'v1' },
+            { name: 'UGLINK_CACHE', type: 'kv_namespace', namespace_id: 'namespace-id' }
+          ]
+        });
+      }
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}/workers/scripts/uglink-test-2/settings`)) {
+        return envelope(null, 404);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }));
+
+    const { env } = environment();
+    const initial = await openSession(env);
+    const response = await worker.fetch(inspectRequest(initial.cookie, initial.bootstrap.csrfToken), env);
+    const body = await response.json() as { status: string; suggestedName?: string; workerName: string };
+
+    expect(response.status).toBe(200);
+    expect(body.status).toBe('ours');
+    expect(body.suggestedName).toBe('uglink-test-2');
+    expect(body.workerName).toBe('uglink-test');
+  });
+
+  it('inspect marks a same-name foreign worker as taken', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}/workers/scripts/uglink-test/settings`)) {
+        return envelope({ bindings: [{ name: 'OTHER_APP', type: 'plain_text', text: 'true' }] });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }));
+
+    const { env } = environment();
+    const initial = await openSession(env);
+    const response = await worker.fetch(inspectRequest(initial.cookie, initial.bootstrap.csrfToken), env);
+    const body = await response.json() as { status: string; suggestedName?: string };
+
+    expect(response.status).toBe(200);
+    expect(body.status).toBe('taken');
+    expect(body.suggestedName).toBeUndefined();
+  });
+
+  it('refuses to connect to an unrelated Worker with the same name', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}`)) {
+        return envelope({ id: ACCOUNT_ID, name: 'Test Account' });
+      }
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}/workers/domains`)) return envelope([]);
+      if (url.includes(`/accounts/${ACCOUNT_ID}/storage/kv/namespaces`)) return envelope([]);
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}/workers/scripts/uglink-test/settings`)) {
+        return envelope({ bindings: [{ name: 'OTHER_APP', type: 'plain_text', text: 'true' }] });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }));
+
+    const { env } = environment();
+    const initial = await openSession(env);
+    const response = await worker.fetch(connectionRequest(initial.cookie, initial.bootstrap.csrfToken), env);
+    const body = await response.json() as { error: { code: string } };
+
+    expect(response.status).toBe(409);
+    expect(body.error.code).toBe('cloudflare_worker_name_conflict');
+  });
+
+  it('connects without inferring configuration when the current cloud record is missing', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}`)) {
+        return envelope({ id: ACCOUNT_ID, name: 'Test Account' });
+      }
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}/workers/domains`)) return envelope([]);
+      if (url.includes(`/accounts/${ACCOUNT_ID}/storage/kv/namespaces?`)) return envelope([]);
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}/workers/scripts/uglink-test/settings`)) {
+        return envelope({
+          bindings: [
+            { name: 'UGLINK_CONTROL_MANAGED', type: 'plain_text', text: 'v1' },
+            { name: 'UGLINK_CACHE', type: 'kv_namespace', namespace_id: 'namespace-id' }
+          ]
+        });
+      }
+      if (url.endsWith('/values/uglink-control%3Aconfiguration%3Av2')) return envelope(null, 404);
+      throw new Error(`Unexpected fetch: ${url}`);
+    }));
+
+    const { env } = environment();
+    const initial = await openSession(env);
+    const response = await worker.fetch(connectionRequest(initial.cookie, initial.bootstrap.csrfToken), env);
+    const body = await response.json() as BootstrapResponse;
+
+    expect(response.status).toBe(200);
+    expect('cloudConfiguration' in body).toBe(false);
+    expect(body.configuration?.deployed).toEqual(defaultConfig());
+  });
+
+  it('marks the connection route as cloudflare after a CF connect', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}`)) return envelope({ id: ACCOUNT_ID, name: 'Test Account' });
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}/workers/domains`)) return envelope([]);
+      if (url.includes(`/accounts/${ACCOUNT_ID}/storage/kv/namespaces`)) return envelope([]);
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}/workers/scripts/uglink-test/settings`)) return envelope(null, 404);
+      throw new Error(`Unexpected fetch: ${url}`);
+    }));
+
+    const { env } = environment();
+    const initial = await openSession(env);
+    expect(initial.bootstrap.accessMode).toBe('setup');
+
+    const response = await worker.fetch(connectionRequest(initial.cookie, initial.bootstrap.csrfToken), env);
+    const body = await response.json() as BootstrapResponse;
+    expect(body.accessMode).toBe('cloudflare');
+  });
+
+  it('allows a server-only session to authenticate without any Cloudflare connection', async () => {
+    const { env } = environment();
+    const initial = await openSession(env);
+    expect(initial.bootstrap.authenticated).toBe(false);
+    expect(initial.bootstrap.accessMode).toBe('setup');
+
+    const response = await worker.fetch(modeRequest(initial.cookie, initial.bootstrap.csrfToken, 'server'), env);
+    const body = await response.json() as BootstrapResponse;
+    expect(response.status).toBe(200);
+    expect(body.authenticated).toBe(true);
+    expect(body.accessMode).toBe('server');
+    expect(body.target).toBeUndefined();
+    expect(body.providers.cloudflare.state).toBe('disconnected');
+
+    // The choice persists across subsequent bootstrap calls.
+    const again = await worker.fetch(new Request(`${ORIGIN}/api/bootstrap`, {
+      headers: { Cookie: initial.cookie }
+    }), env);
+    const persisted = await again.json() as BootstrapResponse;
+    expect(persisted.authenticated).toBe(true);
+    expect(persisted.accessMode).toBe('server');
+  });
+
+  it('switching back to cloudflare without a connection returns to the setup state', async () => {
+    const { env } = environment();
+    const initial = await openSession(env);
+    await worker.fetch(modeRequest(initial.cookie, initial.bootstrap.csrfToken, 'server'), env);
+    const switched = await worker.fetch(modeRequest(initial.cookie, initial.bootstrap.csrfToken, 'cloudflare'), env);
+    const body = await switched.json() as BootstrapResponse;
+
+    expect(switched.status).toBe(200);
+    expect(body.accessMode).toBe('cloudflare');
+    expect(body.authenticated).toBe(false);
+  });
+
+  it('rejects an unknown access route', async () => {
+    const { env } = environment();
+    const initial = await openSession(env);
+    const response = await worker.fetch(modeRequest(initial.cookie, initial.bootstrap.csrfToken, 'whatever'), env);
+    const body = await response.json() as { error: { code: string } };
+    expect(response.status).toBe(400);
+    expect(body.error.code).toBe('invalid_access_mode');
+  });
+
+  it('rejects a token that cannot access both Workers and Workers KV', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}`)) {
+        return envelope({ id: ACCOUNT_ID, name: 'Test Account' });
+      }
+      if (url.endsWith(`/accounts/${ACCOUNT_ID}/workers/domains`)) return envelope(null, 403);
+      if (url.includes(`/accounts/${ACCOUNT_ID}/storage/kv/namespaces`)) return envelope([]);
+      throw new Error(`Unexpected fetch: ${url}`);
+    }));
+
+    const { env, values } = environment();
+    const initial = await openSession(env);
+    const response = await worker.fetch(connectionRequest(initial.cookie, initial.bootstrap.csrfToken), env);
+    const body = await response.json() as { error: { code: string; message: string } };
+
+    expect(response.status).toBe(403);
+    expect(body.error.code).toBe('cloudflare_permissions_missing');
+    expect(body.error.message).toContain('API Token');
+    expect([...values.values()].every((value) => !value.includes(API_TOKEN))).toBe(true);
+  });
+});

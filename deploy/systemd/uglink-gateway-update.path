@@ -1,0 +1,11 @@
+# UGLINK 网关手动更新触发器：监听更新请求文件（NAS 控制台 / 9090 面板写入）。
+# 兼容旧版 systemd，使用 PathExists（服务启动时会删除该文件，下次写入会再次触发）。
+# 安装：cp 本文件到 /etc/systemd/system/ 后执行
+#   systemctl daemon-reload && systemctl enable --now uglink-gateway-update.path
+[Unit]
+Description=UGLINK gateway update request watcher
+[Path]
+PathExists=/opt/uglink/gateway-server-data/update-request
+Unit=uglink-gateway-update.service
+[Install]
+WantedBy=multi-user.target

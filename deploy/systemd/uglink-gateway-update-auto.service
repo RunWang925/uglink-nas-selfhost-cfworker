@@ -1,0 +1,10 @@
+# UGLINK 网关自动更新执行单元（由 uglink-gateway-update.timer 定时触发）。
+# 仅当仓库 VERSION 高于本地时才会更新；默认不启用，确认手动更新稳定后再开启：
+#   systemctl enable --now uglink-gateway-update-auto.timer
+[Unit]
+Description=UGLINK gateway auto update check
+After=docker.service
+[Service]
+Type=oneshot
+ExecStart=/opt/uglink/server-update.sh auto
+TimeoutStartSec=1800

@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:uglink:config-schema:v2",
+  "title": "UGLINK Worker configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "uglink", "services"],
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "version": {
+      "const": 2
+    },
+    "uglink": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "username"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$"
+        },
+        "username": {
+          "type": "string"
+        }
+      }
+    },
+    "services": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "hostname", "port"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"
+          },
+          "hostname": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253,
+            "format": "hostname"
+          },
+          "port": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "accessMode": {
+            "type": "string",
+            "enum": ["proxy", "ticket"],
+            "default": "proxy",
+            "description": "proxy 保留自定义域名反向代理；ticket 仅签发票据，自定义域名作为跳转入口。"
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          }
+        }
+      }
+    },
+    "deployment": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workersDev": {
+          "const": false,
+          "description": "Gateway 只允许通过自定义域名访问。"
+        },
+        "previewUrls": {
+          "const": false,
+          "description": "Gateway 不创建版本预览地址。"
+        }
+      }
+    }
+  }
+}

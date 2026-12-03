@@ -1,0 +1,9 @@
+{
+  "$schema": "./uglink.config.schema.json",
+  "version": 2,
+  "uglink": {
+    "id": "",
+    "username": ""
+  },
+  "services": []
+}

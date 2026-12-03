@@ -1,0 +1,30 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "uglink-gateway-cf",
+  "main": "../src/interfaces/http/gateway/worker.ts",
+  "compatibility_date": "2026-08-03",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "placement": {
+    "mode": "smart"
+  },
+  "vars": {
+    "UGLINK_CONTROL_MANAGED": "v1",
+    "UGLINK_ID": "",
+    "USERNAME": "",
+    "SERVICE_MAP": "{}",
+    "SETUP_MODE": "true",
+    "SESSION_NAMESPACE": "setup"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "UGLINK_CACHE",
+      "id": "00000000000000000000000000000000"
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  }
+}

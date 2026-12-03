@@ -1,0 +1,34 @@
+# 自托管网关部署（免 Cloudflare）
+# 用法：docker compose -f compose.node.yaml up -d --build
+#
+# 说明：
+# - network_mode: host 直接使用宿主机网络，面板/网关端口无需逐一映射，
+#   新增端口映射后保存即可生效，不用改本文件。
+# - 首次启动后执行 `docker logs uglink-gateway-server` 获取管理面板访问令牌，
+#   打开 http://服务器IP:9090 输入令牌即可配置。
+# - 固定令牌：在 .env 中设置 ADMIN_TOKEN。
+
+services:
+  uglink-gateway-server:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.node-gateway
+    image: uglink-gateway-server:local
+    container_name: uglink-gateway-server
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      CONFIG_FILE: /data/config.json
+      TRAFFIC_FILE: /data/traffic.json
+      ADMIN_PORT: ${ADMIN_PORT:-9090}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      # 未设置时 9090 为只读状态屏；设置后可通过临时解锁在面板编辑。
+      UNLOCK_TOKEN: ${UNLOCK_TOKEN:-}
+      # 绿联 NAS 密码（可选）：在 .env 设置 UGREEN_PASSWORD 后，密码经环境变量
+      # 注入、优先于 config.json 且不落盘，缩小明文密码泄露面。
+      PASSWORD: ${UGREEN_PASSWORD:-}
+      # 票据签发节流窗口（秒），默认 300；同一设备 30 分钟内复用跳转不受此限制。
+      UGLINK_TICKET_THROTTLE_SECONDS: ${UGLINK_TICKET_THROTTLE_SECONDS:-}
+      HOST: 0.0.0.0
+    volumes:
+      - ./gateway-server-data:/data

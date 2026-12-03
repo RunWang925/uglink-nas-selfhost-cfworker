@@ -1,0 +1,9 @@
+# UGLINK 网关手动更新执行单元（由 uglink-gateway-update.path 触发）。
+[Unit]
+Description=UGLINK gateway manual update
+After=docker.service
+[Service]
+Type=oneshot
+ExecStartPre=/bin/rm -f /opt/uglink/gateway-server-data/update-request
+ExecStart=/opt/uglink/server-update.sh manual
+TimeoutStartSec=1800

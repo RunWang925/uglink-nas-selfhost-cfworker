@@ -1,0 +1,8 @@
+# UGLINK 网关自动更新定时器（每天 04:30 检查一次，错过的下次开机补跑）。
+[Unit]
+Description=UGLINK gateway daily auto update
+[Timer]
+OnCalendar=*-*-* 04:30:00
+Persistent=true
+[Install]
+WantedBy=timers.target
